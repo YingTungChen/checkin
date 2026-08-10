@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>報到掃描台</title>
+<style>
+  :root{
+    --bg:#0e1116; --panel:#171c24; --line:#262d38;
+    --fg:#e8ecf1; --dim:#8b95a5;
+    --ok:#1fa971; --dup:#e0a02a; --bad:#d9484f;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{height:100%;margin:0}
+  body{
+    background:var(--bg);color:var(--fg);
+    font:16px/1.4 -apple-system,BlinkMacSystemFont,"Noto Sans TC","PingFang TC",sans-serif;
+    display:flex;flex-direction:column;
+    padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    overflow:hidden;
+  }
+
+  /* ── 統計列 ── */
+  #bar{display:flex;align-items:center;gap:14px;padding:10px 14px;background:var(--panel);border-bottom:1px solid var(--line);flex:none}
+  .stat{display:flex;align-items:baseline;gap:5px}
+  .stat b{font-size:22px;font-variant-numeric:tabular-nums}
+  .stat span{font-size:12px;color:var(--dim)}
+  #bar .sep{color:var(--line)}
+  #camBtn{margin-left:auto;background:none;border:1px solid var(--line);color:var(--dim);
+          border-radius:8px;padding:7px 11px;font-size:13px;font-family:inherit}
+
+  /* ── 鏡頭 ── */
+  #stage{position:relative;flex:1 1 auto;min-height:0;background:#000;overflow:hidden}
+  #v{width:100%;height:100%;object-fit:cover;display:block}
+  #frame{position:absolute;inset:0;pointer-events:none;
+         display:flex;align-items:center;justify-content:center}
+  #frame div{width:min(64vw,64vh,300px);aspect-ratio:1;border:3px solid rgba(255,255,255,.85);
+             border-radius:18px;box-shadow:0 0 0 100vmax rgba(0,0,0,.42)}
+  #stage.flash-ok #frame div{border-color:var(--ok)}
+  #stage.flash-dup #frame div{border-color:var(--dup)}
+  #stage.flash-bad #frame div{border-color:var(--bad)}
+
+  #start{position:absolute;inset:0;display:flex;flex-direction:column;gap:14px;
+         align-items:center;justify-content:center;background:#0e1116;text-align:center;padding:24px}
+  #start p{color:var(--dim);font-size:13px;margin:0;max-width:19em}
+  #start button{background:#2f6df6;border:0;color:#fff;font-size:18px;font-weight:600;
+                padding:16px 34px;border-radius:12px;font-family:inherit}
+
+  /* ── 結果 ── */
+  #result{flex:none;padding:16px 18px;min-height:118px;display:flex;flex-direction:column;
+          justify-content:center;gap:3px;border-top:1px solid var(--line);transition:background .12s}
+  #result.idle{background:var(--panel)}
+  #result.ok{background:var(--ok)}
+  #result.dup{background:var(--dup);color:#241c05}
+  #result.bad{background:var(--bad)}
+  #rTitle{font-size:13px;font-weight:700;letter-spacing:.14em;opacity:.85}
+  #rName{font-size:31px;font-weight:700;line-height:1.15;word-break:break-all}
+  #rSub{font-size:13px;opacity:.85;font-variant-numeric:tabular-nums}
+
+  /* ── 組別進度 ── */
+  #groups{flex:none;display:flex;gap:6px;overflow-x:auto;padding:9px 14px;
+          background:var(--panel);border-top:1px solid var(--line);scrollbar-width:none}
+  #groups::-webkit-scrollbar{display:none}
+  #groups .g{flex:none;font-size:12px;color:var(--dim);border:1px solid var(--line);
+             border-radius:999px;padding:4px 10px;white-space:nowrap;font-variant-numeric:tabular-nums}
+  #groups .g.full{color:var(--ok);border-color:rgba(31,169,113,.5)}
+  #groups .g b{color:var(--fg);font-weight:600}
+  #groups .g.full b{color:var(--ok)}
+
+  /* ── 底列 ── */
+  footer{flex:none;display:flex;align-items:center;gap:8px;padding:9px 14px 12px;
+         background:var(--panel);border-top:1px solid var(--line);overflow-x:auto;scrollbar-width:none}
+  footer::-webkit-scrollbar{display:none}
+  footer button{flex:none;background:none;border:1px solid var(--line);color:var(--dim);
+                border-radius:8px;padding:8px 12px;font-size:13px;font-family:inherit;white-space:nowrap}
+  #hint{margin-left:auto;font-size:11px;color:var(--dim);text-align:right;white-space:nowrap}
+</style>
+</head>
+<body>
+
+<header id="bar">
+  <div class="stat"><b id="done">–</b><span>已報到</span></div>
+  <span class="sep">/</span>
+  <div class="stat"><b id="total">–</b><span>總人數</span></div>
+  <button id="camBtn" type="button">切換鏡頭</button>
+</header>
+
+<div id="stage">
+  <video id="v" playsinline muted autoplay></video>
+  <div id="frame"><div></div></div>
+  <div id="start">
+    <button type="button">開始掃描</button>
+    <p>需要允許使用相機。建議把裝置固定在入口桌面，QR 對準框內即可，不用按任何鍵。</p>
+  </div>
+</div>
+
+<div id="result" class="idle">
+  <div id="rTitle">待機中</div>
+  <div id="rName">—</div>
+  <div id="rSub"></div>
+</div>
+
+<div id="groups"></div>
+
+<footer>
+  <button id="manualBtn" type="button">手動輸入</button>
+  <button id="soundBtn" type="button">🔊 音效開</button>
+  <button id="staffBtn" type="button">👤 設定名字</button>
+  <span id="hint"></span>
+</footer>
+
+<script>
+(function () {
+  'use strict';
+
+  // ── 設定 ────────────────────────────────────────────────
+  // 這份網頁不用改任何東西。後端網址與密鑰都由試算表產生的網址帶進來
+  // （報到 → 顯示掃描台網址），第一次開啟就存進這台裝置。
+  // 想寫死也可以，把 /exec 網址填在這裡就會當成預設值。
+  var API_DEFAULT = '';
+
+  var $ = function (id) { return document.getElementById(id); };
+  var video = $('v'), stage = $('stage');
+
+  var stream = null, detector = null, scanning = false;
+  var facing = 'environment';
+  var busy = false;              // 有請求在路上，先不掃
+  var lastCode = '', seenAt = 0; // 同一張碼的去彈跳
+  var CLEAR_MS = 1200;           // 同一張碼離開畫面多久後才允許再判讀
+  var COOLDOWN_MS = 900;         // 每次判讀後的暫停
+  var soundOn = true;
+  var canvas = document.createElement('canvas');
+  var cctx = canvas.getContext('2d', { willReadFrequently: true });
+
+  // ── 設定值與經手人 ──────────────────────────────────────
+  // 後端網址與密鑰放在網址的 # 後面（# 不會送到伺服器，所以不會進主機的存取記錄），
+  // 第一次開啟就存進這台裝置，之後直接開網頁也能用。
+  var KEY_STORE = 'checkin_key', API_STORE = 'checkin_api', STAFF_STORE = 'checkin_staff';
+  var apiKey = '', API = '', staff = '';
+
+  function store(k, v) {
+    try {
+      if (v === undefined) return localStorage.getItem(k);
+      localStorage.setItem(k, v);
+    } catch (e) { return null; }
+  }
+
+  (function loadConfig() {
+    function fromHash(name) {
+      var m = new RegExp('[#&]' + name + '=([^&]+)').exec(location.hash);
+      return m ? decodeURIComponent(m[1]) : '';
+    }
+    var k = fromHash('k'), a = fromHash('api');
+    if (k) store(KEY_STORE, k);
+    if (a) store(API_STORE, a);
+    // 設定從網址列抹掉，免得截圖或轉傳時外洩
+    if ((k || a) && history.replaceState) history.replaceState(null, '', location.pathname + location.search);
+
+    apiKey = k || store(KEY_STORE) || '';
+    API    = a || store(API_STORE) || API_DEFAULT;
+    staff  = store(STAFF_STORE) || '';
+  })();
+
+  function paintStaff() {
+    $('staffBtn').textContent = staff ? '👤 ' + staff : '👤 設定名字';
+  }
+
+  // ── 後端呼叫（JSONP；本機測試時走 window.MOCK_API）──────
+  // 用 JSONP 而不是 fetch：Apps Script 的 /exec 會 302 轉到別的網域，CORS 很難搞定，
+  // 而 <script src> 天生不受同源限制。代價是只能用 GET。
+  var seq = 0;
+  function callServer(fn, arg) {
+    return new Promise(function (resolve, reject) {
+      if (window.MOCK_API && window.MOCK_API[fn]) {
+        Promise.resolve(window.MOCK_API[fn](arg)).then(resolve, reject);
+        return;
+      }
+      if (API.indexOf('http') !== 0 || !apiKey) {
+        reject(new Error('請用主辦人給的完整網址開啟（含 #k=… 那一段）'));
+        return;
+      }
+
+      var cb = '__cb' + (++seq);
+      var s = document.createElement('script');
+      var timer = setTimeout(function () { done(); reject(new Error('連線逾時')); }, 20000);
+
+      function done() {
+        clearTimeout(timer);
+        window[cb] = undefined;
+        try { delete window[cb]; } catch (e) {}
+        if (s.parentNode) s.parentNode.removeChild(s);
+      }
+
+      window[cb] = function (res) { done(); resolve(res); };
+      s.onerror = function () { done(); reject(new Error('連線失敗')); };
+      s.src = API
+        + '?fn=' + encodeURIComponent(fn)
+        + '&k=' + encodeURIComponent(apiKey)
+        + (arg === undefined ? '' : '&code=' + encodeURIComponent(arg))
+        + (staff ? '&by=' + encodeURIComponent(staff) : '')
+        + '&callback=' + cb;
+      document.head.appendChild(s);
+    });
+  }
+
+  // ── 音效 ────────────────────────────────────────────────
+  var ac = null;
+  function initAudio() {
+    if (ac) { if (ac.state === 'suspended') ac.resume(); return; }
+    var C = window.AudioContext || window.webkitAudioContext;
+    if (C) ac = new C();
+  }
+  function beep(kind) {
+    if (!soundOn || !ac) return;
+    var seq2 = kind === 'ok'  ? [[880, 0, .07], [1320, .08, .10]]
+             : kind === 'dup' ? [[420, 0, .11], [420, .17, .11]]
+             :                  [[190, 0, .38]];
+    var t0 = ac.currentTime;
+    seq2.forEach(function (s) {
+      var f = s[0], at = t0 + s[1], d = s[2];
+      var o = ac.createOscillator(), g = ac.createGain();
+      o.type = 'square';
+      o.frequency.value = f;
+      g.gain.setValueAtTime(0.0001, at);
+      g.gain.exponentialRampToValueAtTime(0.22, at + 0.008);
+      g.gain.exponentialRampToValueAtTime(0.0001, at + d);
+      o.connect(g); g.connect(ac.destination);
+      o.start(at); o.stop(at + d + 0.02);
+    });
+  }
+
+  // ── 畫面 ────────────────────────────────────────────────
+  function show(cls, title, name, sub) {
+    $('result').className = cls;
+    $('rTitle').textContent = title;
+    $('rName').textContent = name;
+    $('rSub').textContent = sub || '';
+    var f = cls === 'ok' ? 'flash-ok' : cls === 'dup' ? 'flash-dup' : cls === 'bad' ? 'flash-bad' : '';
+    stage.className = f;
+    if (f) setTimeout(function () { stage.className = ''; }, 700);
+  }
+
+  function renderStats(s) {
+    if (!s || typeof s.total !== 'number') return;
+    $('done').textContent = s.done;
+    $('total').textContent = s.total;
+    var box = $('groups');
+    box.innerHTML = '';
+    (s.groups || []).forEach(function (g) {
+      var el = document.createElement('div');
+      el.className = 'g' + (g.done >= g.total ? ' full' : '');
+      el.innerHTML = g.name + ' <b>' + g.done + '</b>/' + g.total;
+      box.appendChild(el);
+    });
+  }
+
+  // ── 判讀結果處理 ─────────────────────────────────────────
+  function submit(code) {
+    busy = true;
+    $('hint').textContent = '送出中…';
+    callServer('checkIn', code).then(function (res) {
+      $('hint').textContent = '';
+      if (!res) { show('bad', '錯誤', '無回應'); beep('bad'); return; }
+      if (res.status === 'ok') {
+        show('ok', '報到成功', res.name || code, [res.group, res.at].filter(Boolean).join('　·　'));
+        beep('ok');
+      } else if (res.status === 'duplicate') {
+        show('dup', '重複報到', res.name || code, '已於 ' + (res.at || '稍早') + ' 報到過');
+        beep('dup');
+      } else if (res.status === 'notfound') {
+        show('bad', '查無此碼', '名單中沒有', res.code || code);
+        beep('bad');
+      } else {
+        show('bad', '錯誤', res.message || '未知錯誤', code);
+        beep('bad');
+      }
+      renderStats(res);
+    }).catch(function (err) {
+      $('hint').textContent = '';
+      show('bad', '連線失敗', '請再刷一次', String(err && err.message ? err.message : err));
+      beep('bad');
+      lastCode = '';                        // 失敗的碼允許立刻重刷
+    }).then(function () {
+      setTimeout(function () { busy = false; }, COOLDOWN_MS);
+    });
+  }
+
+  function onCode(code) {
+    code = String(code || '').trim();
+    if (!code) return;
+
+    // QR 內容若是網址（例如 https://.../exec?t=XXXX），取出 t / token / id 參數
+    var m = /[?&](?:t|token|id)=([^&#\s]+)/i.exec(code);
+    if (m) code = decodeURIComponent(m[1]);
+
+    seenAt = Date.now();
+    // 同一張碼還在畫面上就不重送；要等它離開（見 loop 裡的 CLEAR_MS 判定）
+    if (code === lastCode) return;
+    lastCode = code;
+    submit(code);
+  }
+
+  // ── 掃描迴圈 ────────────────────────────────────────────
+  function loop() {
+    if (!scanning) return;
+    var delay = 90;
+    // 上一張碼離開畫面夠久了，解除鎖定，同一個人才能再刷一次
+    if (lastCode && Date.now() - seenAt > CLEAR_MS) lastCode = '';
+    try {
+      if (!busy && video.readyState >= 2 && video.videoWidth) {
+        if (detector) {
+          detector.detect(video).then(function (list) {
+            if (list && list.length) onCode(list[0].rawValue);
+          }).catch(function () {});
+        } else if (window.jsQR) {
+          var w = 480;
+          var h = Math.round(video.videoHeight * (w / video.videoWidth));
+          canvas.width = w; canvas.height = h;
+          cctx.drawImage(video, 0, 0, w, h);
+          var img = cctx.getImageData(0, 0, w, h);
+          var r = jsQR(img.data, w, h, { inversionAttempts: 'dontInvert' });
+          if (r && r.data) onCode(r.data);
+          delay = 130;   // 純 JS 解碼較吃 CPU，放慢一點
+        }
+      }
+    } catch (e) { /* 單幀失敗不中斷迴圈 */ }
+    setTimeout(loop, delay);
+  }
+
+  // ── 相機 ────────────────────────────────────────────────
+  function stopCamera() {
+    if (stream) { stream.getTracks().forEach(function (t) { t.stop(); }); stream = null; }
+  }
+
+  function startCamera() {
+    stopCamera();
+    return navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false
+    }).then(function (s) {
+      stream = s;
+      video.srcObject = s;
+      return video.play();
+    });
+  }
+
+  function ensureDecoder() {
+    if ('BarcodeDetector' in window) {
+      return window.BarcodeDetector.getSupportedFormats().then(function (f) {
+        if (f.indexOf('qr_code') >= 0) detector = new window.BarcodeDetector({ formats: ['qr_code'] });
+      }).catch(function () {});
+    }
+    return Promise.resolve();
+  }
+
+  // BarcodeDetector 不支援時（主要是 iOS Safari）才載入 jsQR
+  function loadFallback() {
+    if (detector || window.jsQR) return Promise.resolve();
+    return new Promise(function (resolve, reject) {
+      var s = document.createElement('script');
+      s.src = 'https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js';
+      s.onload = resolve;
+      s.onerror = function () { reject(new Error('解碼器載入失敗，請確認網路')); };
+      document.head.appendChild(s);
+    });
+  }
+
+  function begin() {
+    initAudio();
+    if (!staff) askStaff();
+    $('start').style.display = 'none';
+    show('idle', '待機中', '請對準 QR code', '');
+
+    ensureDecoder()
+      .then(loadFallback)
+      .then(startCamera)
+      .then(function () {
+        scanning = true;
+        $('hint').textContent = detector ? '' : 'jsQR 模式';
+        loop();
+      })
+      .catch(function (err) {
+        $('start').style.display = 'flex';
+        show('bad', '無法啟動', '相機或解碼器失敗', String(err && err.message ? err.message : err));
+      });
+  }
+
+  function askStaff() {
+    var v = window.prompt('你的名字（會記進試算表的「報到經手人」欄，可留空）', staff || '');
+    if (v === null) return;
+    staff = String(v).trim().slice(0, 40);
+    store(STAFF_STORE, staff);
+    paintStaff();
+  }
+
+  // ── 事件 ────────────────────────────────────────────────
+  $('start').querySelector('button').addEventListener('click', begin);
+  $('staffBtn').addEventListener('click', askStaff);
+
+  $('camBtn').addEventListener('click', function () {
+    facing = facing === 'environment' ? 'user' : 'environment';
+    if (scanning) startCamera().catch(function (err) {
+      show('bad', '切換失敗', '沿用原鏡頭', String(err && err.message ? err.message : err));
+    });
+  });
+
+  $('soundBtn').addEventListener('click', function () {
+    soundOn = !soundOn;
+    this.textContent = soundOn ? '🔊 音效開' : '🔇 音效關';
+    if (soundOn) { initAudio(); beep('ok'); }
+  });
+
+  $('manualBtn').addEventListener('click', function () {
+    var code = window.prompt('輸入代碼（QR 刷不到時用）');
+    if (code) { lastCode = ''; onCode(code); }
+  });
+
+  // 切到背景時關鏡頭省電，回來自動接上
+  document.addEventListener('visibilitychange', function () {
+    if (!scanning) return;
+    if (document.hidden) stopCamera();
+    else startCamera().catch(function () {});
+  });
+
+  // 起始統計
+  paintStaff();
+  callServer('getStats').then(function (res) {
+    if (res && res.status === 'error') { $('hint').textContent = res.message; return; }
+    renderStats(res);
+  }).catch(function (err) {
+    $('hint').textContent = String(err && err.message ? err.message : err);
+  });
+})();
+</script>
+</body>
+</html>
