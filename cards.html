@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>報到單列印</title>
+<style>
+  :root { --line:#d9dee5; --dim:#6b7480; }
+  *{ box-sizing:border-box }
+  body{
+    margin:0; background:#f2f4f7; color:#1a1f26;
+    font:15px/1.5 -apple-system,BlinkMacSystemFont,"Noto Sans TC","PingFang TC",sans-serif;
+  }
+
+  /* ── 工具列（列印時隱藏）── */
+  #bar{
+    position:sticky; top:0; z-index:5; display:flex; align-items:center; gap:12px;
+    flex-wrap:wrap; padding:12px 18px; background:#fff; border-bottom:1px solid var(--line);
+  }
+  #bar h1{ font-size:16px; margin:0; font-weight:700 }
+  #bar .sp{ margin-left:auto }
+  #bar button{
+    font:inherit; padding:8px 16px; border-radius:8px; border:1px solid var(--line);
+    background:#fff; color:#1a1f26;
+  }
+  #bar button.primary{ background:#2f6df6; border-color:#2f6df6; color:#fff; font-weight:600 }
+  #bar label{ font-size:13px; color:var(--dim); display:flex; align-items:center; gap:6px }
+  #msg{ font-size:13px; color:var(--dim) }
+
+  /* ── 卡片 ── */
+  #sheet{ padding:18px; }
+  #cards{
+    display:grid; gap:10px;
+    grid-template-columns:repeat(auto-fill, minmax(210px, 1fr));
+    max-width:1100px; margin:0 auto;
+  }
+  .card{
+    background:#fff; border:1px solid var(--line); border-radius:10px;
+    padding:14px 12px; text-align:center; break-inside:avoid; page-break-inside:avoid;
+  }
+  .card .grp{ font-size:12px; color:var(--dim); letter-spacing:.06em }
+  .card .name{ font-size:22px; font-weight:700; margin:2px 0 10px; word-break:break-all }
+  .card .qr{ width:min(100%,150px); margin:0 auto }
+  .card .qr svg{ display:block; width:100%; height:auto }
+  .card .tok{
+    margin-top:8px; font-size:13px; letter-spacing:.13em; color:#3a424d;
+    font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
+  }
+
+  /* ── 列印 ── */
+  @page { size:A4; margin:10mm; }
+  @media print{
+    body{ background:#fff }
+    #bar{ display:none }
+    #sheet{ padding:0 }
+    #cards{ gap:0; max-width:none; grid-template-columns:repeat(3, 1fr) }
+    .card{ border:1px dashed #bbb; border-radius:0; margin:-0.5px; padding:10px 8px }
+    .card .name{ font-size:19px }
+    .card .qr{ width:min(100%,132px) }
+  }
+</style>
+</head>
+<body>
+
+<header id="bar">
+  <h1>報到單列印</h1>
+  <span id="msg">讀取名單中…</span>
+  <span class="sp"></span>
+  <label><input type="checkbox" id="showToken" checked> 印出代碼</label>
+  <label>每列 <select id="cols">
+    <option value="2">2 張</option>
+    <option value="3" selected>3 張</option>
+    <option value="4">4 張</option>
+  </select></label>
+  <button type="button" class="primary" id="printBtn">列印 / 存成 PDF</button>
+</header>
+
+<div id="sheet"><div id="cards"></div></div>
+
+<script>
+(function () {
+  'use strict';
+
+  var $ = function (id) { return document.getElementById(id); };
+
+  // 設定沿用掃描台那一套：從網址的 # 帶進來，之後存在這台裝置
+  var KEY_STORE = 'checkin_key', API_STORE = 'checkin_api';
+  var apiKey = '', API = '';
+
+  function store(k, v) {
+    try {
+      if (v === undefined) return localStorage.getItem(k);
+      localStorage.setItem(k, v);
+    } catch (e) { return null; }
+  }
+
+  (function loadConfig() {
+    function fromHash(name) {
+      var m = new RegExp('[#&]' + name + '=([^&]+)').exec(location.hash);
+      return m ? decodeURIComponent(m[1]) : '';
+    }
+    var k = fromHash('k'), a = fromHash('api');
+    if (k) store(KEY_STORE, k);
+    if (a) store(API_STORE, a);
+    if ((k || a) && history.replaceState) history.replaceState(null, '', location.pathname + location.search);
+    apiKey = k || store(KEY_STORE) || '';
+    API    = a || store(API_STORE) || '';
+  })();
+
+  var seq = 0;
+  function callServer(fn) {
+    return new Promise(function (resolve, reject) {
+      if (window.MOCK_API && window.MOCK_API[fn]) {
+        Promise.resolve(window.MOCK_API[fn]()).then(resolve, reject);
+        return;
+      }
+      if (API.indexOf('http') !== 0 || !apiKey) {
+        reject(new Error('請用主辦人給的完整網址開啟（含 #k=… 那一段）'));
+        return;
+      }
+      var cb = '__cb' + (++seq);
+      var s  = document.createElement('script');
+      var timer = setTimeout(function () { done(); reject(new Error('連線逾時')); }, 20000);
+
+      function done() {
+        clearTimeout(timer);
+        window[cb] = undefined;
+        try { delete window[cb]; } catch (e) {}
+        if (s.parentNode) s.parentNode.removeChild(s);
+      }
+
+      window[cb] = function (res) { done(); resolve(res); };
+      s.onerror  = function () { done(); reject(new Error('連線失敗')); };
+      s.src = API + '?fn=' + encodeURIComponent(fn)
+                  + '&k=' + encodeURIComponent(apiKey)
+                  + '&callback=' + cb;
+      document.head.appendChild(s);
+    });
+  }
+
+  // QR 編碼器。在瀏覽器裡算，不經過任何產圖服務，所以名單不會離開這台電腦。
+  function loadEncoder() {
+    if (window.qrcode) return Promise.resolve();
+    return new Promise(function (resolve, reject) {
+      var s = document.createElement('script');
+      s.src = 'https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js';
+      s.onload  = resolve;
+      s.onerror = function () { reject(new Error('QR 編碼器載入失敗，請確認網路')); };
+      document.head.appendChild(s);
+    });
+  }
+
+  var people = [];
+
+  function render() {
+    var withToken = $('showToken').checked;
+    var box = $('cards');
+    box.innerHTML = '';
+
+    people.forEach(function (p) {
+      var qr = qrcode(0, 'M');          // 版本自動、容錯等級 M
+      qr.addData(p.token);
+      qr.make();
+
+      var card = document.createElement('div');
+      card.className = 'card';
+
+      if (p.group) {
+        var g = document.createElement('div');
+        g.className = 'grp';
+        g.textContent = p.group;
+        card.appendChild(g);
+      }
+
+      var n = document.createElement('div');
+      n.className = 'name';
+      n.textContent = p.name;
+      card.appendChild(n);
+
+      var q = document.createElement('div');
+      q.className = 'qr';
+      q.innerHTML = qr.createSvgTag({ scalable: true });   // SVG 才印得銳利
+      card.appendChild(q);
+
+      if (withToken) {
+        var t = document.createElement('div');
+        t.className = 'tok';
+        t.textContent = p.token;        // QR 刷不到時可以手動輸入這串
+        card.appendChild(t);
+      }
+
+      box.appendChild(card);
+    });
+
+    $('msg').textContent = '共 ' + people.length + ' 張';
+  }
+
+  function setCols() {
+    // 只影響螢幕預覽；列印固定用 @media print 那組
+    $('cards').style.gridTemplateColumns = 'repeat(' + $('cols').value + ', 1fr)';
+  }
+
+  $('printBtn').addEventListener('click', function () { window.print(); });
+  $('showToken').addEventListener('change', render);
+  $('cols').addEventListener('change', setCols);
+
+  Promise.all([callServer('roster'), loadEncoder()])
+    .then(function (r) {
+      var res = r[0];
+      if (!res || res.status !== 'ok') throw new Error((res && res.message) || '讀取失敗');
+      people = res.people || [];
+      if (!people.length) throw new Error('名單是空的，或還沒產生 Token');
+      setCols();
+      render();
+    })
+    .catch(function (err) {
+      $('msg').textContent = '❌ ' + (err && err.message ? err.message : err);
+    });
+})();
+</script>
+</body>
+</html>
