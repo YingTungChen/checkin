@@ -46,6 +46,13 @@
   #start button{background:#2f6df6;border:0;color:#fff;font-size:18px;font-weight:600;
                 padding:16px 34px;border-radius:12px;font-family:inherit}
 
+  /* 更正提示：樂觀顯示之後伺服器給了不同答案才會出現 */
+  #toast{position:absolute;left:10px;right:10px;bottom:10px;background:rgba(224,160,42,.96);
+         color:#241c05;border-radius:10px;padding:11px 14px;font-size:14px;font-weight:600;
+         box-shadow:0 6px 20px rgba(0,0,0,.4);opacity:0;transform:translateY(8px);
+         transition:opacity .18s,transform .18s;pointer-events:none}
+  #toast.show{opacity:1;transform:none}
+
   /* ── 結果 ── */
   #result{flex:none;padding:16px 18px;min-height:118px;display:flex;flex-direction:column;
           justify-content:center;gap:3px;border-top:1px solid var(--line);transition:background .12s}
@@ -74,6 +81,7 @@
   footer button{flex:none;background:none;border:1px solid var(--line);color:var(--dim);
                 border-radius:8px;padding:8px 12px;font-size:13px;font-family:inherit;white-space:nowrap}
   #hint{margin-left:auto;font-size:11px;color:var(--dim);text-align:right;white-space:nowrap}
+  #hint.warn{color:var(--dup)}
 </style>
 </head>
 <body>
@@ -88,6 +96,7 @@
 <div id="stage">
   <video id="v" playsinline muted autoplay></video>
   <div id="frame"><div></div></div>
+  <div id="toast"></div>
   <div id="start">
     <button type="button">開始掃描</button>
     <p>需要允許使用相機。建議把裝置固定在入口桌面，QR 對準框內即可，不用按任何鍵。</p>
@@ -119,23 +128,25 @@
   // 想寫死也可以，把 /exec 網址填在這裡就會當成預設值。
   var API_DEFAULT = '';
 
+  var REFRESH_MS = 30000;   // 多久跟伺服器對一次名單（順便讓 Apps Script 保持熱機）
+  var RETRY_MS   = 4000;    // 送出失敗後隔多久重試
+  var CLEAR_MS   = 1200;    // 同一張碼離開畫面多久後才允許再判讀
+  var COOLDOWN_MS = 700;    // 每次判讀後的暫停
+
   var $ = function (id) { return document.getElementById(id); };
   var video = $('v'), stage = $('stage');
 
   var stream = null, detector = null, scanning = false;
   var facing = 'environment';
-  var busy = false;              // 有請求在路上，先不掃
-  var lastCode = '', seenAt = 0; // 同一張碼的去彈跳
-  var CLEAR_MS = 1200;           // 同一張碼離開畫面多久後才允許再判讀
-  var COOLDOWN_MS = 900;         // 每次判讀後的暫停
+  var busy = false;
+  var lastCode = '', seenAt = 0;
   var soundOn = true;
   var canvas = document.createElement('canvas');
   var cctx = canvas.getContext('2d', { willReadFrequently: true });
 
   // ── 設定值與經手人 ──────────────────────────────────────
-  // 後端網址與密鑰放在網址的 # 後面（# 不會送到伺服器，所以不會進主機的存取記錄），
-  // 第一次開啟就存進這台裝置，之後直接開網頁也能用。
-  var KEY_STORE = 'checkin_key', API_STORE = 'checkin_api', STAFF_STORE = 'checkin_staff';
+  var KEY_STORE = 'checkin_key', API_STORE = 'checkin_api',
+      STAFF_STORE = 'checkin_staff', QUEUE_STORE = 'checkin_queue';
   var apiKey = '', API = '', staff = '';
 
   function store(k, v) {
@@ -153,26 +164,20 @@
     var k = fromHash('k'), a = fromHash('api');
     if (k) store(KEY_STORE, k);
     if (a) store(API_STORE, a);
-    // 設定從網址列抹掉，免得截圖或轉傳時外洩
     if ((k || a) && history.replaceState) history.replaceState(null, '', location.pathname + location.search);
-
     apiKey = k || store(KEY_STORE) || '';
     API    = a || store(API_STORE) || API_DEFAULT;
     staff  = store(STAFF_STORE) || '';
   })();
 
-  function paintStaff() {
-    $('staffBtn').textContent = staff ? '👤 ' + staff : '👤 設定名字';
-  }
-
-  // ── 後端呼叫（JSONP；本機測試時走 window.MOCK_API）──────
-  // 用 JSONP 而不是 fetch：Apps Script 的 /exec 會 302 轉到別的網域，CORS 很難搞定，
+  // ── 後端呼叫（JSONP）────────────────────────────────────
+  // Apps Script 的 /exec 會 302 轉到別的網域，fetch 處理跨網域轉址很麻煩，
   // 而 <script src> 天生不受同源限制。代價是只能用 GET。
   var seq = 0;
-  function callServer(fn, arg) {
+  function callServer(fn, params) {
     return new Promise(function (resolve, reject) {
       if (window.MOCK_API && window.MOCK_API[fn]) {
-        Promise.resolve(window.MOCK_API[fn](arg)).then(resolve, reject);
+        Promise.resolve(window.MOCK_API[fn]((params || {}).code)).then(resolve, reject);
         return;
       }
       if (API.indexOf('http') !== 0 || !apiKey) {
@@ -181,7 +186,7 @@
       }
 
       var cb = '__cb' + (++seq);
-      var s = document.createElement('script');
+      var s  = document.createElement('script');
       var timer = setTimeout(function () { done(); reject(new Error('連線逾時')); }, 20000);
 
       function done() {
@@ -192,15 +197,166 @@
       }
 
       window[cb] = function (res) { done(); resolve(res); };
-      s.onerror = function () { done(); reject(new Error('連線失敗')); };
-      s.src = API
-        + '?fn=' + encodeURIComponent(fn)
-        + '&k=' + encodeURIComponent(apiKey)
-        + (arg === undefined ? '' : '&code=' + encodeURIComponent(arg))
-        + (staff ? '&by=' + encodeURIComponent(staff) : '')
-        + '&callback=' + cb;
+      s.onerror  = function () { done(); reject(new Error('連線失敗')); };
+
+      var qs = '?fn=' + encodeURIComponent(fn) + '&k=' + encodeURIComponent(apiKey);
+      for (var key in (params || {})) {
+        if (params[key] !== undefined && params[key] !== '') {
+          qs += '&' + key + '=' + encodeURIComponent(params[key]);
+        }
+      }
+      s.src = API + qs + '&callback=' + cb;
       document.head.appendChild(s);
     });
+  }
+
+  // ── 本機名單 ────────────────────────────────────────────
+  // 掃到碼時先查這份，立刻給答案；寫入試算表丟到背景佇列。
+  // Apps Script 每次請求固定要 1.5～3 秒，等它回應才顯示的話現場會很卡。
+  var people = {};        // TOKEN → {name, group, done, at, pending}
+  var rosterLoaded = false;
+
+  function norm(v) { return String(v == null ? '' : v).trim().toUpperCase(); }
+
+  function applyRoster(list) {
+    var next = {};
+    (list || []).forEach(function (p) {
+      var k = norm(p.token);
+      var old = people[k];
+      next[k] = {
+        name:  p.name,
+        group: p.group || '未分組',
+        // 本機已經記成報到、但伺服器還沒確認的，不要被伺服器的舊資料蓋回去
+        done:  p.done || (old && old.done) || false,
+        at:    p.at || (old && old.at) || '',
+        pending: old ? old.pending : false
+      };
+    });
+    people = next;
+    rosterLoaded = true;
+    renderStats();
+  }
+
+  function renderStats() {
+    var total = 0, done = 0, byGroup = {}, order = [];
+    for (var k in people) {
+      var p = people[k];
+      total++;
+      if (p.done) done++;
+      if (!byGroup[p.group]) { byGroup[p.group] = { name: p.group, done: 0, total: 0 }; order.push(p.group); }
+      byGroup[p.group].total++;
+      if (p.done) byGroup[p.group].done++;
+    }
+    if (!total) return;
+
+    $('done').textContent  = done;
+    $('total').textContent = total;
+
+    order.sort();
+    var box = $('groups');
+    box.innerHTML = '';
+    order.forEach(function (g) {
+      var s = byGroup[g];
+      var el = document.createElement('div');
+      el.className = 'g' + (s.done >= s.total ? ' full' : '');
+      el.innerHTML = s.name + ' <b>' + s.done + '</b>/' + s.total;
+      box.appendChild(el);
+    });
+  }
+
+  function refreshRoster() {
+    return callServer('roster').then(function (res) {
+      if (res && res.status === 'ok') applyRoster(res.people);
+      else if (res && res.message) $('hint').textContent = res.message;
+    }).catch(function (err) {
+      if (!rosterLoaded) $('hint').textContent = String(err && err.message ? err.message : err);
+    });
+  }
+
+  // ── 送出佇列 ────────────────────────────────────────────
+  // 存在 localStorage，重整或當掉都不會掉單；斷網會一直重試到補上為止。
+  var queue = [];
+  var sending = false;
+
+  function loadQueue() {
+    try { queue = JSON.parse(store(QUEUE_STORE) || '[]') || []; } catch (e) { queue = []; }
+  }
+  function saveQueue() { store(QUEUE_STORE, JSON.stringify(queue)); }
+
+  function paintQueue() {
+    var h = $('hint');
+    if (queue.length) {
+      h.className = 'warn';
+      h.textContent = '未同步 ' + queue.length + ' 筆';
+    } else {
+      h.className = '';
+      h.textContent = detector || !scanning ? '' : 'jsQR 模式';
+    }
+  }
+
+  function enqueue(code, by) {
+    queue.push({ code: code, by: by });
+    saveQueue();
+    paintQueue();
+    pump();
+  }
+
+  function pump() {
+    if (sending || !queue.length) return;
+    sending = true;
+    var job = queue[0];
+
+    callServer('checkIn', { code: job.code, by: job.by }).then(function (res) {
+      queue.shift();
+      saveQueue();
+      reconcile(job.code, res);
+      sending = false;
+      paintQueue();
+      pump();
+    }).catch(function () {
+      // 沒送成功就留在佇列裡，等下次重試
+      sending = false;
+      paintQueue();
+      setTimeout(pump, RETRY_MS);
+    });
+  }
+
+  /** 伺服器的答案跟本機不一致時，更正名單並提示 */
+  function reconcile(code, res) {
+    var k = norm(code);
+    var p = people[k];
+    if (p) p.pending = false;
+    if (!res) return;
+
+    if (res.status === 'ok') {
+      if (p) { p.done = true; p.at = res.at || p.at; }
+    } else if (res.status === 'duplicate') {
+      if (p) { p.done = true; p.at = res.at || p.at; }
+      toast('⚠︎ ' + ((p && p.name) || code) + '　其實稍早已報到過（' + (res.at || '時間不明') + '）');
+    } else if (res.status === 'notfound') {
+      toast('⚠︎ 代碼 ' + code + ' 不在名單上，那筆沒有記錄');
+      if (p) p.done = false;
+    } else if (res.status === 'error') {
+      toast('⚠︎ ' + ((p && p.name) || code) + ' 寫入失敗：' + (res.message || '未知錯誤'));
+      if (p) p.done = false;
+    }
+
+    // 伺服器回的統計是權威值，拿來校正本機的計數
+    if (typeof res.total === 'number') {
+      $('done').textContent  = res.done;
+      $('total').textContent = res.total;
+    }
+    renderStats();
+  }
+
+  var toastTimer = null;
+  function toast(text) {
+    var el = $('toast');
+    el.textContent = text;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.classList.remove('show'); }, 5000);
+    beep('dup');
   }
 
   // ── 音效 ────────────────────────────────────────────────
@@ -212,11 +368,11 @@
   }
   function beep(kind) {
     if (!soundOn || !ac) return;
-    var seq2 = kind === 'ok'  ? [[880, 0, .07], [1320, .08, .10]]
-             : kind === 'dup' ? [[420, 0, .11], [420, .17, .11]]
-             :                  [[190, 0, .38]];
+    var notes = kind === 'ok'  ? [[880, 0, .07], [1320, .08, .10]]
+              : kind === 'dup' ? [[420, 0, .11], [420, .17, .11]]
+              :                  [[190, 0, .38]];
     var t0 = ac.currentTime;
-    seq2.forEach(function (s) {
+    notes.forEach(function (s) {
       var f = s[0], at = t0 + s[1], d = s[2];
       var o = ac.createOscillator(), g = ac.createGain();
       o.type = 'square';
@@ -240,71 +396,81 @@
     if (f) setTimeout(function () { stage.className = ''; }, 700);
   }
 
-  function renderStats(s) {
-    if (!s || typeof s.total !== 'number') return;
-    $('done').textContent = s.done;
-    $('total').textContent = s.total;
-    var box = $('groups');
-    box.innerHTML = '';
-    (s.groups || []).forEach(function (g) {
-      var el = document.createElement('div');
-      el.className = 'g' + (g.done >= g.total ? ' full' : '');
-      el.innerHTML = g.name + ' <b>' + g.done + '</b>/' + g.total;
-      box.appendChild(el);
-    });
+  function nowHHMMSS() {
+    var d = new Date(), p = function (n) { return (n < 10 ? '0' : '') + n; };
+    return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
   }
 
-  // ── 判讀結果處理 ─────────────────────────────────────────
-  function submit(code) {
-    busy = true;
-    $('hint').textContent = '送出中…';
-    callServer('checkIn', code).then(function (res) {
-      $('hint').textContent = '';
-      if (!res) { show('bad', '錯誤', '無回應'); beep('bad'); return; }
-      if (res.status === 'ok') {
-        show('ok', '報到成功', res.name || code, [res.group, res.at].filter(Boolean).join('　·　'));
-        beep('ok');
-      } else if (res.status === 'duplicate') {
-        show('dup', '重複報到', res.name || code, '已於 ' + (res.at || '稍早') + ' 報到過');
-        beep('dup');
-      } else if (res.status === 'notfound') {
-        show('bad', '查無此碼', '名單中沒有', res.code || code);
+  // ── 掃到一組代碼 ─────────────────────────────────────────
+  function handle(code) {
+    var k = norm(code);
+    var p = people[k];
+
+    // 名單還沒下載完，或這組碼本機查不到 → 只能等伺服器
+    if (!rosterLoaded || !p) {
+      show('idle', '查詢中', code, '等待伺服器回應…');
+      callServer('checkIn', { code: code, by: staff }).then(function (res) {
+        if (!res) { show('bad', '錯誤', '無回應'); beep('bad'); return; }
+        if (res.status === 'ok') {
+          show('ok', '報到成功', res.name || code, [res.group, res.at].filter(Boolean).join('　·　'));
+          beep('ok');
+        } else if (res.status === 'duplicate') {
+          show('dup', '重複報到', res.name || code, '已於 ' + (res.at || '稍早') + ' 報到過');
+          beep('dup');
+        } else if (res.status === 'notfound') {
+          show('bad', '查無此碼', '名單中沒有', res.code || code);
+          beep('bad');
+        } else {
+          show('bad', '錯誤', res.message || '未知錯誤', code);
+          beep('bad');
+        }
+        if (typeof res.total === 'number') { $('done').textContent = res.done; $('total').textContent = res.total; }
+        refreshRoster();
+      }).catch(function (err) {
+        show('bad', '連線失敗', '請再刷一次', String(err && err.message ? err.message : err));
         beep('bad');
-      } else {
-        show('bad', '錯誤', res.message || '未知錯誤', code);
-        beep('bad');
-      }
-      renderStats(res);
-    }).catch(function (err) {
-      $('hint').textContent = '';
-      show('bad', '連線失敗', '請再刷一次', String(err && err.message ? err.message : err));
-      beep('bad');
-      lastCode = '';                        // 失敗的碼允許立刻重刷
-    }).then(function () {
-      setTimeout(function () { busy = false; }, COOLDOWN_MS);
-    });
+        lastCode = '';
+      });
+      return;
+    }
+
+    // 本機就知道答案 → 立刻回饋，寫入丟背景
+    if (p.done) {
+      show('dup', '重複報到', p.name, '已於 ' + (p.at || '稍早') + ' 報到過');
+      beep('dup');
+      return;
+    }
+
+    p.done = true;
+    p.at = nowHHMMSS();
+    p.pending = true;
+    show('ok', '報到成功', p.name, [p.group, p.at].filter(Boolean).join('　·　'));
+    beep('ok');
+    renderStats();
+    enqueue(code, staff);
   }
 
   function onCode(code) {
     code = String(code || '').trim();
     if (!code) return;
 
-    // QR 內容若是網址（例如 https://.../exec?t=XXXX），取出 t / token / id 參數
+    // QR 內容若是網址（例如 https://.../?t=XXXX），取出 t / token / id 參數
     var m = /[?&](?:t|token|id)=([^&#\s]+)/i.exec(code);
     if (m) code = decodeURIComponent(m[1]);
 
     seenAt = Date.now();
-    // 同一張碼還在畫面上就不重送；要等它離開（見 loop 裡的 CLEAR_MS 判定）
-    if (code === lastCode) return;
+    if (code === lastCode) return;      // 同一張碼還在畫面上就不重送
     lastCode = code;
-    submit(code);
+
+    busy = true;
+    handle(code);
+    setTimeout(function () { busy = false; }, COOLDOWN_MS);
   }
 
   // ── 掃描迴圈 ────────────────────────────────────────────
   function loop() {
     if (!scanning) return;
     var delay = 90;
-    // 上一張碼離開畫面夠久了，解除鎖定，同一個人才能再刷一次
     if (lastCode && Date.now() - seenAt > CLEAR_MS) lastCode = '';
     try {
       if (!busy && video.readyState >= 2 && video.videoWidth) {
@@ -376,7 +542,7 @@
       .then(startCamera)
       .then(function () {
         scanning = true;
-        $('hint').textContent = detector ? '' : 'jsQR 模式';
+        paintQueue();
         loop();
       })
       .catch(function (err) {
@@ -391,6 +557,10 @@
     staff = String(v).trim().slice(0, 40);
     store(STAFF_STORE, staff);
     paintStaff();
+  }
+
+  function paintStaff() {
+    $('staffBtn').textContent = staff ? '👤 ' + staff : '👤 設定名字';
   }
 
   // ── 事件 ────────────────────────────────────────────────
@@ -415,21 +585,31 @@
     if (code) { lastCode = ''; onCode(code); }
   });
 
-  // 切到背景時關鏡頭省電，回來自動接上
+  // 切到背景時關鏡頭省電，回來自動接上並補送佇列
   document.addEventListener('visibilitychange', function () {
-    if (!scanning) return;
-    if (document.hidden) stopCamera();
-    else startCamera().catch(function () {});
+    if (document.hidden) { if (scanning) stopCamera(); return; }
+    if (scanning) startCamera().catch(function () {});
+    pump();
+    refreshRoster();
   });
 
-  // 起始統計
-  paintStaff();
-  callServer('getStats').then(function (res) {
-    if (res && res.status === 'error') { $('hint').textContent = res.message; return; }
-    renderStats(res);
-  }).catch(function (err) {
-    $('hint').textContent = String(err && err.message ? err.message : err);
+  window.addEventListener('online', function () { pump(); refreshRoster(); });
+
+  // 還有沒送出的資料就攔一下，免得關掉分頁時掉單
+  window.addEventListener('beforeunload', function (e) {
+    if (!queue.length) return;
+    e.preventDefault();
+    e.returnValue = '';
   });
+
+  // ── 起動 ────────────────────────────────────────────────
+  paintStaff();
+  loadQueue();
+  paintQueue();
+  pump();
+  refreshRoster();
+  // 定時對名單：抓得到別台裝置刷的人，也讓 Apps Script 保持熱機
+  setInterval(function () { if (!document.hidden) refreshRoster(); }, REFRESH_MS);
 })();
 </script>
 </body>
